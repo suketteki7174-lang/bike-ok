@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0,user-scalable=no">
+<title>SUKET TEKI CYCLE GPS – GARMIN FINAL</title>
+
+<!-- Fonts & Leaflet -->
+<link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+
+<!-- PWA Manifest -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#ff7b00">
+
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent;}
+body{font-family:Segoe UI,Roboto;background:#000;color:#fff;display:flex;flex-direction:column;min-height:100vh;}
+header{background:linear-gradient(180deg,#111,#000);padding:10px;text-align:center;border-bottom:2px solid #ff7b00;}
+header h1{margin:0;font-family:Orbitron;font-size:17px;letter-spacing:3px;color:#ff7b00;}
+#map{height:35vh;}
+#dash{padding:6px;display:grid;grid-template-columns:repeat(2,1fr);gap:6px;}
+.box{background:#141414;border-radius:12px;padding:6px;text-align:center;}
+.label{font-size:11px;color:#aaa;}
+.value{font-size:22px;font-weight:900;color:#00e676;}
+.speed{grid-column:span 2;}
+.speed .value{font-size:40px;}
+#elevWrap{grid-column:span 2;height:70px;}
+#elevChart{width:100%;height:100%;background:#081028;border-radius:12px;display:block;}
+.controls{grid-column:span 2;display:flex;gap:6px;margin-top:0;}
+button{flex:1;padding:12px;font-weight:900;border:none;border-radius:12px;font-size:14px;}
+button:disabled{opacity:.4;}
+#start{background:#00c853;}
+#pause{background:#ff9800;}
+#stop{background:#f44336;color:#fff;}
+#reset{background:#607d8b;color:#fff;}
+#gpx{background:#3f51b5;color:#fff;}
+#split{grid-column:span 2;background:#0b0b0b;border-radius:12px;padding:6px;font-size:12px;margin-top:4px;}
+</style>
+</head>
+<body>
+
+<header><h1>SUKET TEKI CYCLE GPS</h1></header>
+<div id="map"></div>
+
+<div id="dash">
+ <div class="box speed">
+  <div class="label">SPEED</div>
+  <div class="value" id="speed">0.0 km/h</div>
+ </div>
+ <div class="box">
+  <div class="label">DISTANCE</div>
+  <div class="value" id="dist">0.00 km</div>
+ </div>
+ <div class="box">
+  <div class="label">DURATION</div>
+  <div class="value" id="time">00:00:00</div>
+ </div>
+ <div class="box">
+  <div class="label">ALTITUDE</div>
+  <div class="value" id="alt">0 m</div>
+ </div>
+ <div class="box">
+  <div class="label">ELEV GAIN</div>
+  <div class="value" id="gain">0 m</div>
+ </div>
+ <div id="elevWrap"><canvas id="elevChart"></canvas></div>
+
+ <div class="controls">
+  <button id="start">▶ START</button>
+  <button id="pause">⏸ PAUSE</button>
+  <button id="stop">⏹ STOP</button>
+ </div>
+ <div class="controls">
+  <button id="reset">🔄 RESET</button>
+  <button id="gpx">⬇ GPX</button>
+ </div>
+ <div id="split">SPLIT 5 MENIT:</div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+/* ===== MAP ===== */
+const map=L.map("map",{zoomControl:false}).setView([-7.9,113.7],14);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png").addTo(map);
+let marker=L.marker([-7.9,113.7]).addTo(map);
+let line=L.polyline([],{color:"#00e676",weight:5}).addTo(map);
+
+/* ===== STATE ===== */
+const STATE={IDLE:0,RUNNING:1,PAUSED:2,STOPPED:3};
+let state=STATE.IDLE;
+
+/* ===== DATA ===== */
+let watch=null,timer=null,lastTick=0,elapsed=0;
+let route=[],lastPoint=null,distTotal=0,elevGain=0,lastSplit=0;
+
+/* ===== AUDIO ===== */
+const ac=new (window.AudioContext||window.webkitAudioContext)();
+function beep(f=800,d=120){
+ const o=ac.createOscillator(),g=ac.createGain();
+ o.frequency.value=f;o.connect(g);g.connect(ac.destination);
+ o.start();g.gain.exponentialRampToValueAtTime(0.0001,ac.currentTime+d/1000);
+ o.stop(ac.currentTime+d/1000);
+}
+
+/* ===== TIME FORMAT ===== */
+function fmt(ms){let s=Math.floor(ms/1000),m=Math.floor(s/60),h=Math.floor(m/60);
+ return `${String(h).padStart(2,"0")}:${String(m%60).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;}
+
+/* ===== TIMER ===== */
+function startTimer(){
+ lastTick=Date.now();
+ timer=setInterval(()=>{
+  if(state!==STATE.RUNNING) return;
+  const now=Date.now();
+  elapsed += now-lastTick; lastTick=now;
+  document.getElementById("time").innerText = fmt(elapsed);
+
+  // SPLIT 5 MENIT
+  if(elapsed-lastSplit>=300000){
+    lastSplit=elapsed;
+    document.getElementById("split").innerHTML += `<br>• ${fmt(elapsed)}`;
+    beep(1000);
+  }
+ },1000);
+}
+function stopTimer(){clearInterval(timer);timer=null;}
+
+/* ===== GPS ===== */
+function startGPS(){
+ if(watch) return;
+ if(!navigator.geolocation){alert("Browser tidak mendukung GPS"); return;}
+ watch=navigator.geolocation.watchPosition(p=>{
+  if(state!==STATE.RUNNING) return;
+  const lat=p.coords.latitude,lng=p.coords.longitude;
+  const altv=p.coords.altitude||0;
+  const sp=(p.coords.speed||0)*3.6;
+
+  document.getElementById("speed").innerText=sp.toFixed(1)+" km/h";
+  document.getElementById("alt").innerText=Math.round(altv)+" m";
+
+  if(lastPoint){
+    const d=map.distance([lastPoint.lat,lastPoint.lng],[lat,lng]);
+    distTotal+=d;
+    if(altv>lastPoint.alt) elevGain+=altv-lastPoint.alt;
+  }
+
+  lastPoint={lat,lng,alt:altv,time:Date.now()};
+  route.push(lastPoint);
+
+  document.getElementById("dist").innerText=(distTotal/1000).toFixed(2)+" km";
+  document.getElementById("gain").innerText=Math.round(elevGain)+" m";
+
+  marker.setLatLng([lat,lng]);
+  line.addLatLng([lat,lng]);
+  map.setView([lat,lng],16);
+
+ },e=>console.warn("GPS error: "+e.message),{enableHighAccuracy:true});
+}
+function stopGPS(){if(watch){navigator.geolocation.clearWatch(watch);watch=null;}}
+
+/* ===== RESET ===== */
+function resetAll(){
+ stopTimer(); stopGPS();
+ elapsed=0; lastSplit=0;
+ route=[]; lastPoint=null; distTotal=0; elevGain=0;
+ line.setLatLngs([]);
+ document.getElementById("speed").innerText="0.0 km/h";
+ document.getElementById("dist").innerText="0.00 km";
+ document.getElementById("time").innerText="00:00:00";
+ document.getElementById("alt").innerText="0 m";
+ document.getElementById("gain").innerText="0 m";
+ document.getElementById("split").innerHTML="SPLIT 5 MENIT:";
+ state=STATE.IDLE;
+}
+
+/* ===== BUTTONS ===== */
+document.getElementById("start").onclick = ()=>{
+ if(state===STATE.IDLE || state===STATE.PAUSED){state=STATE.RUNNING; startTimer(); startGPS(); beep(800);}
+};
+document.getElementById("pause").onclick = ()=>{
+ if(state===STATE.RUNNING){state=STATE.PAUSED; stopTimer(); stopGPS(); document.getElementById("speed").innerText="PAUSE"; beep(400);}
+};
+document.getElementById("stop").onclick = ()=>{
+ if(state===STATE.RUNNING || state===STATE.PAUSED){state=STATE.STOPPED; stopTimer(); stopGPS(); document.getElementById("speed").innerText="STOP"; beep(300);}
+};
+document.getElementById("reset").onclick = ()=>{resetAll(); beep(700);};
+document.getElementById("gpx").onclick = ()=>{
+ if(state!==STATE.STOPPED) return alert("Klik STOP dulu sebelum GPX");
+ if(route.length<2) return alert("Tidak ada data GPX");
+ let gpx=`<?xml version="1.0"?><gpx version="1.1" creator="SUKET TEKI"><trk><trkseg>`;
+ route.forEach(r=>{gpx+=`<trkpt lat="${r.lat}" lon="${r.lng}"><ele>${r.alt}</ele><time>${new Date(r.time).toISOString()}</time></trkpt>`;});
+ gpx+=`</trkseg></trk></gpx>`;
+ const a=document.createElement("a"); a.href=URL.createObjectURL(new Blob([gpx],{type:"application/gpx+xml"})); a.download="suket-teki-cycle.gpx"; a.click();
+};
+
+/* ===== ELEVATION CHART ===== */
+const ec=document.getElementById("elevChart");
+const ctx=ec.getContext("2d");
+function drawElev(){
+ ec.width=ec.offsetWidth;
+ const h=ec.height;
+ ctx.clearRect(0,0,ec.width,h);
+ if(route.length<2) return;
+ const elevArr = route.map(r=>r.alt);
+ let min=Math.min(...elevArr),max=Math.max(...elevArr);
+ if(max-min<1) max=min+1;
+ ctx.beginPath();
+ elevArr.forEach((v,i)=>{
+   let x=i*(ec.width/(elevArr.length-1));
+   let y=h-((v-min)/(max-min))*h;
+   i?ctx.lineTo(x,y):ctx.moveTo(x,y);
+ });
+ ctx.strokeStyle="#00e5ff";
+ ctx.lineWidth=2;
+ ctx.stroke();
+ requestAnimationFrame(drawElev);
+}
+drawElev();
+
+/* ===== SERVICE WORKER (PWA) ===== */
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js')
+  .then(()=>console.log('Service Worker registered!'))
+  .catch(err=>console.warn('SW registration failed:', err));
+}
+</script>
+</body>
+</html>
